@@ -6,7 +6,9 @@ import android.app.Dialog
 import android.app.DownloadManager
 import android.content.ContentResolver
 import android.content.ContentValues
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -196,10 +198,10 @@ private val X_DOMAINS = listOf("x.com", "twitter.com")
  *  - 249, 24, 128  розовый цвет лайка (сердечко и счётчик).
  * Если у аккаунта выбрана другая цветовая тема X (жёлтая, оранжевая, зелёная), добавьте её тройку сюда.
  */
-private val ACCENT_SOURCES = listOf("29, 155, 240", "120, 86, 255", "249, 24, 128")
+private val ACCENT_SOURCES = listOf("29, 155, 240", "120, 86, 255", "249, 24, 128", "249, 22, 127")
 
-/** Домены, которые открываются внутри приложения (сам X + вход через Google/Apple). */
-private val INTERNAL_DOMAINS = X_DOMAINS + listOf("google.com", "gstatic.com", "googleapis.com", "apple.com")
+/** Встроенной навигацией остаются только страницы X; внешние сайты открываются браузером. */
+private val INTERNAL_DOMAINS = X_DOMAINS
 
 /** Схемы, которые WebView обрабатывает сам и никогда не отдаёт внешним приложениям. */
 private val LOCAL_SCHEMES = setOf("about", "blob", "data", "javascript")
@@ -230,6 +232,8 @@ private val CORE_SCRIPT = """
             '[data-testid="BottomBar"], a[href="/i/premium_sign_up"] { display: none !important; }' +
             '[data-testid="FloatingActionButtons_Tweet_Button"] { bottom: calc(110px + env(safe-area-inset-bottom, 0px)) !important; ' +
             'z-index: 41 !important; }' +
+            'button[data-testid="unlike"] > div[dir="ltr"] { color: var(--owox-accent) !important; }' +
+            'button[data-testid="unlike"] svg:not([viewBox="0 0 24 24"]) path { fill: var(--owox-accent) !important; }' +
             'html[data-owox-home-feed="1"] header, html[data-owox-home-feed="1"] [role="banner"] { ' +
             'position: sticky !important; top: 0 !important; transform: none !important; translate: none !important; ' +
             'z-index: 40 !important; }' +
@@ -333,12 +337,14 @@ private val CORE_SCRIPT = """
                     }
                 }
 
-                var videos = document.querySelectorAll('[data-testid="videoPlayer"]');
+                var videos = document.querySelectorAll('[data-testid="videoPlayer"], video');
                 for (var playerIndex = 0; !open && playerIndex < videos.length; playerIndex++) {
                     var player = videos[playerIndex];
                     var playerStyle = window.getComputedStyle(player);
                     if (!player.getClientRects().length || playerStyle.display === 'none' || playerStyle.visibility === 'hidden') continue;
-                    var fixedVideoLayer = false;
+                    var playerRect = player.getBoundingClientRect();
+                    var fixedVideoLayer = player.matches('video') &&
+                        playerRect.width >= viewportWidth * 0.88 && playerRect.height >= viewportHeight * 0.55;
                     var ancestor = player;
                     var depth = 0;
                     while (ancestor && depth++ < 5) {
@@ -791,11 +797,8 @@ private val CORE_SCRIPT = """
             rowItem.parentElement.insertBefore(ghItem, rowItem.nextSibling);
         }
 
-        setInterval(function () {
-            reportOverlayVisibility();
-            injectGithubLink();
-        }, 400);
-
+        // Overlay visibility is already scheduled from DOM mutations; avoid a second
+        // 400 ms document scan. The slower poll below covers X changing existing nodes.
         setInterval(report, 2000);
         report();
         injectGithubLink();
@@ -813,6 +816,7 @@ private fun mediaProbeScript(x: Float, y: Float): String = """
         var article = el ? el.closest('article') : null;
         var scope = article || document;
         var videos = scope.querySelectorAll('video');
+        if (!videos.length && article) videos = article.querySelectorAll('[data-testid="videoPlayer"] video, [data-testid="videoPlayer"]');
         var target = null;
         for (var i = 0; i < videos.length; i++) {
             var r = videos[i].getBoundingClientRect();
@@ -825,7 +829,8 @@ private fun mediaProbeScript(x: Float, y: Float): String = """
         var id = '';
         var holder = target.closest('article');
         var time = holder ? holder.querySelector('a[href*="/status/"] time') : null;
-        var href = time ? time.closest('a').getAttribute('href') : location.pathname;
+        var statusLink = time ? time.closest('a') : (holder ? holder.querySelector('a[href*="/status/"]') : null);
+        var href = statusLink ? statusLink.getAttribute('href') : location.pathname;
         var m = /\/status\/(\d+)/.exec(href || '');
         if (m) id = m[1];
         var token = id ? ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '') : '';
@@ -1008,7 +1013,7 @@ private fun tabForUrl(url: String?): Int? {
 
 private fun isInternalUri(uri: Uri): Boolean {
     val host = uri.host?.lowercase()
-    return hostIn(host, INTERNAL_DOMAINS) || host?.startsWith("accounts.google.") == true
+    return hostIn(host, INTERNAL_DOMAINS)
 }
 
 private fun openExternally(context: Context, uri: Uri) {
@@ -1297,7 +1302,7 @@ private fun saveToLegacyStorage(
 }
 
 /** Запрос на сохранение медиа: подпись кнопки и действие. Показывается M3-панелью (см. [SaveMediaSheet]). */
-private data class SaveRequest(val label: String, val onSave: () -> Unit)
+private data class SaveRequest(val label: String, val onSave: () -> Unit, val onCopyLink: (() -> Unit)? = null)
 
 /**
  * Нижняя панель M3 (ModalBottomSheet) с одной главной кнопкой, в стиле остального клиента:
@@ -1336,6 +1341,11 @@ private fun SaveMediaSheet(request: SaveRequest, onDismiss: () -> Unit) {
                     .height(52.dp)
             ) {
                 Text(request.label, style = MaterialTheme.typography.labelLarge)
+            }
+            request.onCopyLink?.let { copyLink ->
+                TextButton(onClick = { closeThen(copyLink) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Копировать ссылку на видео")
+                }
             }
             TextButton(
                 onClick = { closeThen { } },
@@ -1490,6 +1500,25 @@ private fun accentScript(argb: Int): String {
                 for (var i = 0; i < els.length; i++) swapInlineElement(els[i], from, to);
             }
 
+            // SVG-а видимата анимация на лайка X може да задава розово директно в атрибуте fill.
+            function swapSvgColor(element, from, to) {
+                if (!element || !element.getAttribute) return;
+                ['fill', 'stroke'].forEach(function (name) {
+                    var value = element.getAttribute(name);
+                    if (!value) return;
+                    var colorRe = reFor(from || SOURCES);
+                    colorRe.lastIndex = 0;
+                    var fixed = value.replace(colorRe, to).replace(/#f91880|#f9167f/ig, '$cssHex');
+                    if (fixed !== value) element.setAttribute(name, fixed);
+                });
+            }
+            function swapSvgTree(node, from, to) {
+                if (!node || node.nodeType !== 1) return;
+                swapSvgColor(node, from, to);
+                var shapes = node.querySelectorAll('[fill],[stroke]');
+                for (var si = 0; si < shapes.length; si++) swapSvgColor(shapes[si], from, to);
+            }
+
             function queueInline(node) {
                 if (!node || node.nodeType !== 1) return;
                 var selector = st.inlineSelector || inlineSelector(st.inlineSources || SOURCES);
@@ -1571,6 +1600,9 @@ private fun accentScript(argb: Int): String {
                     for (var i = 0; i < records.length; i++) {
                         var record = records[i];
                         if (record.type === 'attributes') {
+                            if (record.attributeName === 'fill' || record.attributeName === 'stroke') {
+                                swapSvgColor(record.target, st.inlineSources || SOURCES, st.cur);
+                            }
                             queueInlineElement(record.target);
                             if (st.pendingInline.has(record.target)) shouldSchedule = true;
                             continue;
@@ -1585,6 +1617,7 @@ private fun accentScript(argb: Int): String {
                         for (var j = 0; added && j < added.length; j++) {
                             var node = added[j];
                             if (!node || node.nodeType !== 1) continue;
+                            swapSvgTree(node, st.inlineSources || SOURCES, st.cur);
                             if (queueStylesheets(node)) {
                                 st.dirty = true;
                                 shouldSchedule = true;
@@ -1595,7 +1628,7 @@ private fun accentScript(argb: Int): String {
                     }
                     if (shouldSchedule) schedule();
                 }).observe(document.documentElement, {
-                    childList: true, subtree: true, attributes: true, attributeFilter: ['style']
+                    childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'fill', 'stroke']
                 });
             }
 
@@ -1608,6 +1641,7 @@ private fun accentScript(argb: Int): String {
             st.inlineRegex = reFor(from);
             swapSheets(from, next);
             swapInline(document, from, next);
+            swapSvgTree(document.documentElement, from, next);
             st.dirty = true; // новые таблицы стилей могли появиться с прошлого вызова
             schedule();
         })();
@@ -1995,7 +2029,6 @@ fun OwOXRoot() {
 
     fun setAccent(color: Color) {
         accent = color
-        prefs.edit().putInt(PREF_ACCENT, color.toArgb()).apply()
     }
 
     // Порядок стабильный: цвет, который уже есть в списке, не двигается, новый встаёт первым.
@@ -2009,6 +2042,10 @@ fun OwOXRoot() {
 
     // Слайдер даёт десятки промежуточных значений, поэтому цвет считается недавним,
     // только если пользователь задержался на нём больше секунды
+    LaunchedEffect(accent) {
+        delay(300)
+        prefs.edit().putInt(PREF_ACCENT, accent.toArgb()).apply()
+    }
     LaunchedEffect(accent) {
         delay(1200)
         pushRecent(accent.toArgb())
@@ -2110,10 +2147,7 @@ fun OwOXRoot() {
             },
             textScale = textScale,
             onTextScaleChange = { value ->
-                if (value != textScale) {
-                    textScale = value
-                    prefs.edit().putInt(PREF_TEXT_SCALE, value).apply()
-                }
+                if (value != textScale) textScale = value
             },
             fontName = customFont?.name,
             fontVersion = customFont?.version ?: 0L,
@@ -2208,9 +2242,16 @@ fun OwOXApp(
     // Цвет акцента для самого X. Применяется с задержкой: слайдер даёт десятки значений в секунду,
     // а перекраска обходит все правила стилей страницы
     val accentState = rememberUpdatedState(accent.toArgb())
-    LaunchedEffect(accent, webView) {
+    LaunchedEffect(accent, webView, showSettings) {
+        if (showSettings) return@LaunchedEffect
         delay(400)
         webView?.evaluateJavascript(accentScript(accent.toArgb()), null)
+    }
+
+    LaunchedEffect(textScale) {
+        delay(250)
+        context.getSharedPreferences("owox_settings", Context.MODE_PRIVATE)
+            .edit().putInt(PREF_TEXT_SCALE, textScale).apply()
     }
 
     // Выбор файлов для вложений в твиты
@@ -2336,6 +2377,11 @@ fun OwOXApp(
                                 domStorageEnabled = true
                                 useWideViewPort = true
                                 loadWithOverviewMode = true
+                                // Предварительно растрирует соседние области WebView, чтобы при
+                                // резком свайпе не появлялись пустые кадры до следующего прохода.
+                                offscreenPreRaster = true
+                                cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                                loadsImagesAutomatically = true
                                 mediaPlaybackRequiresUserGesture = false
                                 javaScriptCanOpenWindowsAutomatically = true
                                 setSupportMultipleWindows(true)
@@ -2397,7 +2443,16 @@ fun OwOXApp(
                                             userAgentString = CHROME_UA
                                         }
                                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                                        webViewClient = WebViewClient()
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView?,
+                                                request: WebResourceRequest
+                                            ): Boolean {
+                                                openExternally(ctx, request.url)
+                                                dialog.dismiss()
+                                                return true
+                                            }
+                                        }
                                         webChromeClient = object : WebChromeClient() {
                                             override fun onCloseWindow(window: WebView?) {
                                                 dialog.dismiss() // WebView уничтожится в OnDismissListener
@@ -2522,16 +2577,25 @@ fun OwOXApp(
                                     val probe = parseVideoProbe(raw)
                                     if (probe != null) {
                                         val label = if (isGifProbe(probe)) "Сохранить GIF" else "Сохранить видео"
-                                        saveRequest = SaveRequest(label) { startDownload(videoDownloadTask(probe)) }
+                                        saveRequest = SaveRequest(
+                                            label = label,
+                                            onSave = { startDownload(videoDownloadTask(probe)) },
+                                            onCopyLink = {
+                                                val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("Ссылка на видео", probe.src))
+                                                Toast.makeText(ctx, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
                                     } else if (imageUrl != null) {
-                                        saveRequest = SaveRequest("Сохранить изображение") {
-                                            startDownload(imageDownloadTask(imageUrl))
-                                        }
+                                        saveRequest = SaveRequest(
+                                            label = "Сохранить изображение",
+                                            onSave = { startDownload(imageDownloadTask(imageUrl)) }
+                                        )
                                     }
                                 }
                                 // Нажатие поглощаем только на картинках; в остальных местах
                                 // остаётся стандартное поведение (например, выделение текста)
-                                imageUrl != null
+                                true
                             }
 
                             loadUrl(X_HOME_URL)
