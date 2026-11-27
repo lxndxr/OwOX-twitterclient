@@ -313,12 +313,24 @@ private val CORE_SCRIPT = """
                 var fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
                 if (fullscreen && (fullscreen.tagName === 'VIDEO' || fullscreen.querySelector('video'))) open = true;
 
+                // Проверяем, открыта ли боковая шторка аккаунта (меню профиля слева)
+                var logoutNode = document.querySelector('a[href="/logout"], [data-testid="AccountSwitcher_Logout_Button"]');
+                if (logoutNode && logoutNode.getClientRects().length) {
+                    open = true;
+                }
+
                 var dialogs = document.querySelectorAll('[role="dialog"]');
                 for (var dialogIndex = 0; !open && dialogIndex < dialogs.length; dialogIndex++) {
                     var dialog = dialogs[dialogIndex];
+                    if (!dialog.getClientRects().length) continue;
                     var dialogRect = dialog.getBoundingClientRect();
-                    if (dialog.getClientRects().length && dialog.querySelector('video,[data-testid="videoPlayer"]') &&
-                        dialogRect.width >= viewportWidth * 0.88 && dialogRect.height >= viewportHeight * 0.75) open = true;
+                    if (dialog.querySelector('video,[data-testid="videoPlayer"]') &&
+                        dialogRect.width >= viewportWidth * 0.88 && dialogRect.height >= viewportHeight * 0.75) {
+                        open = true;
+                    } else if (dialogRect.left <= 8 && dialogRect.height >= viewportHeight * 0.7 &&
+                        dialog.querySelector('a[href*="/settings"], a[href="/logout"]')) {
+                        open = true;
+                    }
                 }
 
                 var videos = document.querySelectorAll('[data-testid="videoPlayer"]');
@@ -604,6 +616,7 @@ private val CORE_SCRIPT = """
             requestAnimationFrame(function () {
                 overlayCheckScheduled = false;
                 reportOverlayVisibility();
+                injectGithubLink();
             });
         }
 
@@ -624,7 +637,8 @@ private val CORE_SCRIPT = """
                     if (node.matches('header,[role="banner"],[role="tablist"]') ||
                         (node.matches('main,[data-testid="primaryColumn"]') &&
                             node.querySelector('header,[role="banner"],[role="tablist"]'))) checkHeader = true;
-                    if (node.matches('[data-testid="sheetDialog"],[role="dialog"],[data-testid="videoPlayer"]')) checkOverlay = true;
+                    if (node.matches('[data-testid="sheetDialog"],[role="dialog"],[data-testid="videoPlayer"],nav') ||
+                        node.querySelector('[role="dialog"],a[href="/logout"],a[href*="/settings"]')) checkOverlay = true;
                     if (queueArticles(node)) runAdFilter = true;
                 }
                 var changedTarget = record.target && record.target.nodeType === 1 ? record.target : record.target.parentElement;
@@ -638,7 +652,8 @@ private val CORE_SCRIPT = """
                     var removed = changed[ri2];
                     if (!removed || removed.nodeType !== 1) continue;
                     if (removed.matches('header,[role="banner"],[role="tablist"],main,[data-testid="primaryColumn"]')) checkHeader = true;
-                    if (removed.matches('[data-testid="sheetDialog"],[role="dialog"],[data-testid="videoPlayer"]')) checkOverlay = true;
+                    if (removed.matches('[data-testid="sheetDialog"],[role="dialog"],[data-testid="videoPlayer"],nav') ||
+                        (removed.querySelector && removed.querySelector('[role="dialog"],a[href="/logout"],a[href*="/settings"]'))) checkOverlay = true;
                 }
             }
             if (checkHeader) scheduleStickyHeader();
@@ -692,8 +707,98 @@ private val CORE_SCRIPT = """
             if (window.OwOXNative) window.OwOXNative.onBadges(n, m);
         }
 
+        // Внедрение кнопки GitHub в боковое меню строго под кнопкой «Выйти»
+        function injectGithubLink() {
+            var existing = document.getElementById('owox-github-link');
+            if (existing && existing.isConnected) return;
+
+            var candidates = document.querySelectorAll('a[href="/logout"], a[href="/settings"], [data-testid="AccountSwitcher_Logout_Button"], [role="link"], [role="menuitem"]');
+            var refLink = null;
+            for (var i = 0; i < candidates.length; i++) {
+                var el = candidates[i];
+                if (!el.getClientRects().length) continue;
+                var txt = (el.textContent || '').trim();
+                var href = el.getAttribute('href') || '';
+                if (href === '/logout' || /^Выйти$|^Log out$/i.test(txt)) {
+                    refLink = el.closest('a, [role="link"], [role="menuitem"], button') || el;
+                    break;
+                }
+            }
+            if (!refLink) return;
+
+            // Поднимаемся до контейнера строки меню (внутри вертикального списка),
+            // чтобы новая кнопка встала строго ПОД «Выйти», а не справа в flex-row
+            var rowItem = refLink;
+            var depth = 0;
+            while (rowItem.parentElement && depth++ < 5) {
+                var parent = rowItem.parentElement;
+                var pStyle = window.getComputedStyle(parent);
+                if (pStyle.display.indexOf('flex') !== -1 && pStyle.flexDirection === 'column' && parent.children.length > 1) {
+                    break;
+                }
+                if (parent.children.length === 1 && parent.tagName !== 'NAV') {
+                    rowItem = parent;
+                } else {
+                    break;
+                }
+            }
+            if (!rowItem.parentElement) return;
+
+            // Если родительский контейнер кнопки «Выйти» сам является горизонтальным flex-рядом,
+            // принудительно делаем его вертикальным или оборачиваем
+            var containerStyle = window.getComputedStyle(rowItem.parentElement);
+            if (containerStyle.display.indexOf('flex') !== -1 && containerStyle.flexDirection === 'row') {
+                rowItem.parentElement.style.setProperty('flex-direction', 'column', 'important');
+                rowItem.parentElement.style.setProperty('align-items', 'stretch', 'important');
+            }
+
+            var ghItem = rowItem.cloneNode(true);
+            ghItem.id = 'owox-github-link';
+            ghItem.style.setProperty('width', '100%', 'important');
+            ghItem.removeAttribute('data-testid');
+
+            var innerLinks = ghItem.tagName === 'A' ? [ghItem] : ghItem.querySelectorAll('a');
+            for (var k = 0; k < innerLinks.length; k++) {
+                innerLinks[k].href = 'https://github.com/lxndxr/OwOX-twitterclient';
+                innerLinks[k].target = '_blank';
+                innerLinks[k].removeAttribute('data-testid');
+            }
+
+            var svg = ghItem.querySelector('svg');
+            if (svg) {
+                svg.setAttribute('viewBox', '0 0 24 24');
+                svg.innerHTML = '<path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/>';
+            }
+
+            var spans = ghItem.querySelectorAll('span');
+            var replaced = false;
+            for (var j = 0; j < spans.length; j++) {
+                if (spans[j].children.length === 0 && spans[j].textContent.trim().length > 0) {
+                    spans[j].textContent = 'GitHub OwOX';
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) ghItem.textContent = 'GitHub OwOX';
+
+            // Перехватываем клик в фазе capture, чтобы React-роутер X не перехватил переход
+            ghItem.addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                window.open('https://github.com/lxndxr/OwOX-twitterclient', '_blank');
+            }, true);
+
+            rowItem.parentElement.insertBefore(ghItem, rowItem.nextSibling);
+        }
+
+        setInterval(function () {
+            reportOverlayVisibility();
+            injectGithubLink();
+        }, 400);
+
         setInterval(report, 2000);
         report();
+        injectGithubLink();
         window.__owoxCoreInitialized = true;
     })();
 """.trimIndent()
@@ -2196,9 +2301,7 @@ fun OwOXApp(
                 .fillMaxSize()
                 .padding(
                     top = innerPadding.calculateTopPadding(),
-                    // Оставляем контент ленты над нижней панелью, чтобы штатные кнопки X
-                    // (например, «Получить Premium») не оказывались под нашей навигацией.
-                    bottom = if (showSettings) innerPadding.calculateBottomPadding() else 112.dp + innerPadding.calculateBottomPadding()
+                    bottom = innerPadding.calculateBottomPadding()
                 )
                 .consumeWindowInsets(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
@@ -2493,7 +2596,7 @@ fun OwOXApp(
                 messageBadge = messageBadge,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = innerPadding.calculateBottomPadding() + 8.dp),
+                    .padding(bottom = 12.dp),
                 onTabClick = { index ->
                     val tab = NavTabs[index]
                     val onlyCloseSettings = showSettings && webTab == index
